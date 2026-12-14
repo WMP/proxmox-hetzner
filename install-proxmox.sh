@@ -36,6 +36,10 @@ pve_country="us"
 pve_filesystem="ext4"
 pve_zfs_raid="raid1"
 pve_disk_list=""
+kernel_version=""
+hvpatch_ring=""
+use_fwknop=false
+list_ifaces=false
 
 # Function to show help message
 show_help() {
@@ -52,7 +56,7 @@ show_help() {
     echo "  --no-color                    Disable colored output"
     echo "  --yes                         Skip all confirmation prompts (auto-accept)"
     echo "  --proxmox-version VERSION     Specify Proxmox version (default: latest)"
-    echo "                                Examples: latest, 8, 8.2, 8.2-1"
+    echo "                                Examples: latest (currently 9.3), 9, 9.3, 9.3-1"
     echo "  --automated-install           Use automated unattended installation"
     echo "                                Only works with Proxmox 9+, skips VNC manual setup"
     echo ""
@@ -106,6 +110,9 @@ show_help() {
     echo "     --pve-fqdn pve.example.com --pve-email admin@example.com \\"
     echo "     --pve-root-password SecurePass123 --pve-filesystem zfs \\"
     echo "     --pve-zfs-raid raid1 --pve-disk-list sda,sdb"
+    echo ""
+    echo "  # Proxmox 9.3 with kernel 7.3 and hvpatch live patching (stable ring):"
+    echo "  $0 --proxmox-version 9.3 --kernel 7.3 --hvpatch stable"
     echo ""
     echo "  # Install specific version with custom network interface:"
     echo "  $0 --proxmox-version 8.2-1 --iface-name enp0s31f6"
@@ -174,6 +181,27 @@ describe_plugin() {
             echo "Required options:"
             echo "    --private-subnet CIDR            Set private subnet (e.g., 192.168.20.0/24)"
             ;;
+        "install_kernel")
+            echo "[Optional]"
+            echo "Installs a selected Proxmox kernel (needs a reachable PVE repo, e.g. no-subscription)."
+            echo "Required options:"
+            echo "    --kernel VERSION                 Series (e.g. 7.3, follows updates) or exact build"
+            echo "                                     (e.g. 7.3.5-1, installed and pinned as default)"
+            ;;
+        "setup_hvpatch")
+            echo "[Optional]"
+            echo "Installs hvpatch kernel live patching (https://github.com/prepaid-host/hvpatch, PVE 9 only)."
+            echo "Required options:"
+            echo "    --hvpatch RING                   Release ring: stable, early or canary"
+            ;;
+        "setup_fwknop")
+            echo "[Optional]"
+            echo "Hides management ports on vmbr0 (nftables) and opens them per IP via fwknop SPA:"
+            echo "SSH for 30 s, PVE :8006 and PBS :8007 for 60 min. Other ifaces (tailscale0, vmbr1) stay open."
+            echo "WARNING: after the first boot ALL other new inbound connections on vmbr0 are dropped."
+            echo "Required options:"
+            echo "    --fwknop                         Enable; client config is saved to /root/fwknop-<host>.rc"
+            ;;
         *)
             echo "No description available"
             echo
@@ -221,6 +249,15 @@ run_plugin() {
         "setup_private_subnet")
             setup_private_subnet
             ;;
+        "install_kernel")
+            install_kernel
+            ;;
+        "setup_hvpatch")
+            setup_hvpatch
+            ;;
+        "setup_fwknop")
+            setup_fwknop
+            ;;
         *)
             echo "Unknown plugin: $1"
             ;;
@@ -228,7 +265,7 @@ run_plugin() {
 }
 
 # Default list of plugins
-plugin_list="update_locale_gen,set_network,run_tteck_post-pve-install,register_acme_account,disable_rpcbind,install_iptables_rule,snat_zone,add_ssh_key_to_authorized_keys,change_ssh_port,add_tun_lxc_device,zabbix_agent,setup_private_subnet"
+plugin_list="update_locale_gen,set_network,run_tteck_post-pve-install,register_acme_account,disable_rpcbind,install_iptables_rule,snat_zone,add_ssh_key_to_authorized_keys,change_ssh_port,add_tun_lxc_device,zabbix_agent,setup_private_subnet,install_kernel,setup_hvpatch,setup_fwknop"
 
 # Parsing command line options
 while [[ $# -gt 0 ]]; do
@@ -252,8 +289,8 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --list-ifaces)
-            print_interface_names
-            exit 0
+            list_ifaces=true
+            shift
             ;;
         --iface-name)
             specified_iface_name="$2"
@@ -363,6 +400,20 @@ while [[ $# -gt 0 ]]; do
         --pve-disk-list)
             pve_disk_list="$2"
             shift
+            shift
+            ;;
+        --kernel)
+            kernel_version="$2"
+            shift
+            shift
+            ;;
+        --hvpatch)
+            hvpatch_ring="$2"
+            shift
+            shift
+            ;;
+        --fwknop)
+            use_fwknop=true
             shift
             ;;
         -h|--help)
@@ -496,6 +547,8 @@ print_interface_names() {
     exit 0
 }
 
+[ "$list_ifaces" = true ] && print_interface_names
+
 # Function to add SSH public key to authorized_keys
 add_ssh_key_to_authorized_keys() {
     if [ -n "$ssh_key" ]; then
@@ -505,7 +558,7 @@ add_ssh_key_to_authorized_keys() {
                 echo -e "${CLR_GREEN}✓ Added SSH public key to authorized_keys${CLR_RESET}"
 
                 # Disable password authentication for SSH
-                ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p $SSHPORT root@$SSHIP "sed -i 's/^PasswordAuthentication yes$/PasswordAuthentication no/' /etc/ssh/sshd_config" 2>&1 | grep -E -v "(Warning: Permanently added |Connection to $SSHIP closed)"
+                ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p $SSHPORT root@$SSHIP "echo 'PasswordAuthentication no' > /etc/ssh/sshd_config.d/10-no-password.conf" 2>&1 | grep -E -v "(Warning: Permanently added |Connection to $SSHIP closed)"
                 echo -e "${CLR_GREEN}✓ Password authentication disabled for SSH${CLR_RESET}"
             else
                 echo "Error: Failed to copy SSH public key to authorized_keys."
@@ -812,10 +865,16 @@ generate_answer_toml() {
 
         IFS=',' read -ra USER_DISKS <<< "$pve_disk_list"
         for user_disk in "${USER_DISKS[@]}"; do
-            # Map to virtio device: first disk -> vda, second -> vdb, etc.
-            local virt_letter=$(printf "\x$(printf %x $((97 + disk_index)))")  # 97 = 'a' in ASCII
-            toml_disks+=("/dev/vd${virt_letter}")
-            ((disk_index++))
+            # QEMU attaches hard_disks in order: hard_disks[0] -> vda, [1] -> vdb, ...
+            disk_index=-1
+            for i in "${!hard_disks[@]}"; do
+                [ "${hard_disks[$i]}" = "/dev/${user_disk#/dev/}" ] && disk_index=$i
+            done
+            if [ "$disk_index" -lt 0 ]; then
+                echo -e "${CLR_RED}✗ Error: disk '$user_disk' not found. Available: ${hard_disks[*]}${CLR_RESET}"
+                exit 1
+            fi
+            toml_disks+=("/dev/vd$(printf "\x$(printf %x $((97 + disk_index)))")")
         done
 
         # Format as TOML array
@@ -825,20 +884,13 @@ generate_answer_toml() {
         disk_list_toml="/dev/vda"
     fi
 
-    # Get network configuration
-    # On OVH, use temporary private IP for installation (bridge 10.0.2.0/24)
-    # The real public IP will be configured later by set_network plugin
-    local gateway cidr dns1 dns2
+    # Temporary install-time network: OVH bridge and QEMU user-net (hostfwd :5555 -> 10.0.2.15:22)
+    # both use 10.0.2.0/24. The real public IP is configured later by the set_network plugin.
+    local gateway="10.0.2.2" cidr="10.0.2.15/24" dns1
     if [ "$use_ovh" = true ]; then
-        gateway="10.0.2.2"
-        cidr="10.0.2.15/24"
         dns1="213.186.33.99"
-        dns2="8.8.8.8"
     else
-        gateway="${MAIN_IPV4_GW}"
-        cidr="${MAIN_IPV4_CIDR}"
         dns1="185.12.64.1"
-        dns2="185.12.64.2"
     fi
     # Read SSH public key if it exists
     local ssh_pub_key=""
@@ -953,29 +1005,35 @@ download_latest_proxmox_iso() {
 
     echo -e "${CLR_CYAN}Selected Proxmox version: $latest_iso_name${CLR_RESET}"
 
+    local iso_filename="$latest_iso_name" expected_sha
+    expected_sha=$(curl -fsSL "${ISO_URL}SHA256SUMS" | awk -v f="$iso_filename" '$2 == f {print $1}')
+    if [ -z "$expected_sha" ]; then
+        echo -e "${CLR_RED}✗ Error: no SHA256 checksum for $iso_filename in ${ISO_URL}SHA256SUMS${CLR_RESET}"
+        exit 1
+    fi
+
     # Store ISO in /tmp (tmpfs with plenty of space)
     latest_iso_name="/tmp/$latest_iso_name"
 
-    # Check if ISO already exists
-    if [ -f "$latest_iso_name" ]; then
-        echo "ISO already exists at $latest_iso_name"
+    # Reuse a cached ISO only if it is complete and intact
+    if [ -f "$latest_iso_name" ] && echo "$expected_sha  $latest_iso_name" | sha256sum -c --quiet 2>/dev/null; then
+        echo "ISO already exists at $latest_iso_name (checksum OK)"
         return
     fi
 
     echo "Downloading the latest ISO file to $latest_iso_name"
-    local iso_filename=$(basename "$latest_iso_name")
-    if curl --help all | grep -q -- --remove-on-error; then
-        curl -f --remove-on-error -o "$latest_iso_name" "$ISO_URL/$iso_filename"
-    else
-        curl -f -o "$latest_iso_name" "$ISO_URL/$iso_filename"
-    fi
-
-    if [ $? -eq 0 ]; then
-        echo -e "${CLR_GREEN}✓ Downloaded the latest ISO image: $latest_iso_name${CLR_RESET}"
-    else
+    if ! curl -f -o "$latest_iso_name" "${ISO_URL}${iso_filename}"; then
         echo -e "${CLR_RED}✗ Error downloading the ISO image.${CLR_RESET}"
+        rm -f "$latest_iso_name"
         exit 1
     fi
+
+    if ! echo "$expected_sha  $latest_iso_name" | sha256sum -c --quiet; then
+        echo -e "${CLR_RED}✗ SHA256 mismatch for $latest_iso_name, file removed.${CLR_RESET}"
+        rm -f "$latest_iso_name"
+        exit 1
+    fi
+    echo -e "${CLR_GREEN}✓ Downloaded and verified ISO image: $latest_iso_name${CLR_RESET}"
 }
 
 # Function to create auto-install ISO using proxmox-auto-install-assistant
@@ -994,8 +1052,14 @@ create_autoinstall_iso() {
         local codename
         codename=$(grep -oP 'VERSION_CODENAME=\K\w+' /etc/os-release 2>/dev/null || echo "bookworm")
 
-        # Add Proxmox repository temporarily
-        echo "deb [trusted=yes] http://download.proxmox.com/debian/pve ${codename} pve-no-subscription" > /etc/apt/sources.list.d/pve-temp.list
+        # Add Proxmox repository temporarily, verified with the Proxmox release key
+        local keyfile="proxmox-release-${codename}.gpg"
+        [ "$codename" = "trixie" ] && keyfile="proxmox-archive-keyring-trixie.gpg"
+        if ! curl -fsSL "https://enterprise.proxmox.com/debian/${keyfile}" -o /usr/share/keyrings/proxmox-temp.gpg; then
+            echo -e "${CLR_RED}✗ Error: cannot download Proxmox key ${keyfile}${CLR_RESET}" >&2
+            return 1
+        fi
+        echo "deb [signed-by=/usr/share/keyrings/proxmox-temp.gpg] http://download.proxmox.com/debian/pve ${codename} pve-no-subscription" > /etc/apt/sources.list.d/pve-temp.list
         apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/pve-temp.list -o Dir::Etc::sourceparts="-" -o APT::Get::List-Cleanup="0" -qq >&2
 
         if apt-get install -y -qq proxmox-auto-install-assistant >&2 2>&1; then
@@ -1149,6 +1213,192 @@ EOF
     " 2>&1 | grep -E -v "(Warning: Permanently added |Connection to $SSHIP closed)"
 
     echo -e "${CLR_GREEN}✓ Private subnet configured on vmbr1${CLR_RESET}"
+}
+
+# Function to install a selected Proxmox kernel
+install_kernel() {
+    [ -z "$kernel_version" ] && return 0
+
+    local pkg pin=""
+    if [[ "$kernel_version" =~ ^[0-9]+\.[0-9]+$ ]]; then
+        pkg="proxmox-kernel-${kernel_version}"  # series meta-package, follows updates
+    elif [[ "$kernel_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$ ]]; then
+        pkg="proxmox-kernel-${kernel_version}-pve-signed"
+        pin="${kernel_version}-pve"
+    else
+        echo -e "${CLR_RED}✗ Error: invalid --kernel '$kernel_version' (use e.g. 7.3 or 7.3.5-1)${CLR_RESET}"
+        exit 1
+    fi
+
+    echo -e "${CLR_CYAN}Installing kernel package $pkg${CLR_RESET}"
+    if ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p $SSHPORT root@$SSHIP "
+        set -e
+        apt-get update -qq
+        apt-get install -y $pkg
+        if [ -n '$pin' ]; then proxmox-boot-tool kernel pin '$pin'; fi
+    "; then
+        echo -e "${CLR_GREEN}✓ Kernel $kernel_version installed${pin:+ and pinned}${CLR_RESET}"
+    else
+        echo -e "${CLR_RED}✗ Error installing $pkg. Is a PVE repository enabled (run_tteck_post-pve-install or a subscription)?${CLR_RESET}"
+        exit 1
+    fi
+}
+
+# Function to install and configure hvpatch (kernel live patching)
+setup_hvpatch() {
+    [ -z "$hvpatch_ring" ] && return 0
+
+    case "$hvpatch_ring" in
+        stable|early|canary) ;;
+        *)
+            echo -e "${CLR_RED}✗ Error: invalid --hvpatch ring '$hvpatch_ring' (stable, early, canary)${CLR_RESET}"
+            exit 1
+            ;;
+    esac
+
+    local repo="https://mirror.prepaid-host.io/hvpatch"
+    # Archive key fingerprint published in the hvpatch README / project-keys/
+    local fpr="DB8753B1CDC036124EC5A30EEF9A8D6CA8A5D348"
+
+    echo -e "${CLR_CYAN}Installing hvpatch (ring: $hvpatch_ring)${CLR_RESET}"
+    if ! ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p $SSHPORT root@$SSHIP "
+        set -e
+        . /etc/os-release
+        if [ \"\$VERSION_CODENAME\" != trixie ]; then echo 'hvpatch requires Proxmox VE 9 (trixie)'; exit 1; fi
+        command -v gpg >/dev/null || apt-get install -y gpg
+        curl -fsSL $repo/apt/hvpatch-archive.asc -o /usr/share/keyrings/hvpatch-archive.asc
+        if ! gpg --show-keys --with-colons /usr/share/keyrings/hvpatch-archive.asc | grep -q '^fpr:.*:$fpr:'; then
+            rm -f /usr/share/keyrings/hvpatch-archive.asc
+            echo 'hvpatch archive key fingerprint mismatch'
+            exit 1
+        fi
+        echo 'deb [signed-by=/usr/share/keyrings/hvpatch-archive.asc] $repo/apt trixie main' > /etc/apt/sources.list.d/hvpatch.list
+        apt-get update -qq
+        apt-get install -y hvpatch
+    "; then
+        echo -e "${CLR_RED}✗ Error installing hvpatch${CLR_RESET}"
+        exit 1
+    fi
+
+    # Inside the installer VM the target kernel is not running yet, so check may fail here.
+    # The hourly timer applies the matching level after the first real boot.
+    ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p $SSHPORT root@$SSHIP "
+        hvpatch setup --repository $repo --key $repo/manifest.pub --ring $hvpatch_ring
+        hvpatch auto enable
+    " || echo -e "${CLR_YELLOW}⚠ hvpatch setup/check reported problems inside the installer VM. After the first boot run: hvpatch check && hvpatch apply${CLR_RESET}"
+    echo -e "${CLR_GREEN}✓ hvpatch installed (ring: $hvpatch_ring). Secure Boot hosts also need: hvpatch mok enroll${CLR_RESET}"
+}
+
+# Function to hide management ports behind fwknop SPA (nftables lockdown of vmbr0)
+setup_fwknop() {
+    [ "$use_fwknop" = true ] || return 0
+
+    local ssh_p="${ssh_port:-22}" host_name
+    echo -e "${CLR_CYAN}Configuring nftables lockdown + fwknop SPA (ssh $ssh_p, pve 8006, pbs 8007)${CLR_RESET}"
+
+    # Not started here: inside the installer VM our own SSH arrives on vmbr0 and would be dropped.
+    if ! ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p $SSHPORT root@$SSHIP \
+        "SSH_P='$ssh_p' SPA_SERVER='$PUBLIC_IPV4' bash -s" <<'REMOTE'
+set -e
+apt-get install -y nftables fwknop-server openssl
+
+mkdir -p /etc/nftables.d
+cat > /etc/nftables.d/hostguard.nft <<EOF
+#!/usr/sbin/nft -f
+# Public lockdown of vmbr0 (host input only; bridged guest traffic is not affected).
+# fwknopd adds client IPs to spa_<port>; the set timeout closes access again.
+table inet hostguard
+delete table inet hostguard
+table inet hostguard {
+    set spa_${SSH_P} { type ipv4_addr; flags timeout; timeout 30s; }
+    set spa_8006 { type ipv4_addr; flags timeout; timeout 60m; }
+    set spa_8007 { type ipv4_addr; flags timeout; timeout 60m; }
+
+    chain input {
+        type filter hook input priority filter - 10; policy accept;
+        iifname != "vmbr0" accept
+        ct state established,related accept
+        ct state invalid drop
+        meta l4proto { icmp, ipv6-icmp } accept
+        udp dport 62201 accept comment "fwknop SPA"
+        udp dport 41641 accept comment "Tailscale direct"
+        tcp dport ${SSH_P} ip saddr @spa_${SSH_P} accept
+        tcp dport 8006 ip saddr @spa_8006 accept
+        tcp dport 8007 ip saddr @spa_8007 accept
+        drop
+    }
+}
+EOF
+nft -c -f /etc/nftables.d/hostguard.nft
+
+cat > /etc/systemd/system/hostguard.service <<'EOF'
+[Unit]
+Description=Public interface lockdown (nftables table inet hostguard)
+DefaultDependencies=no
+Before=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/nftables.d/hostguard.nft
+ExecStop=/usr/sbin/nft delete table inet hostguard
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# Debian fwknopd has no pcap; NFQ needs iptables rules, the UDP server does not.
+sed -i -E '/^(ENABLE_NFQ_CAPTURE|ENABLE_UDP_SERVER|UDPSERV_PORT)\b/d' /etc/fwknop/fwknopd.conf
+printf 'ENABLE_NFQ_CAPTURE N;\nENABLE_UDP_SERVER Y;\nUDPSERV_PORT 62201;\n' >> /etc/fwknop/fwknopd.conf
+
+KEY=$(openssl rand 32 | base64 -w0)
+HMAC=$(openssl rand 64 | base64 -w0)
+# OPEN_PORTS is not enforced for CMD_CYCLE (tested on 2.6.11): only existing nft sets grant access.
+umask 077
+cat > /etc/fwknop/access.conf <<EOF
+SOURCE                 ANY
+REQUIRE_SOURCE_ADDRESS Y
+KEY_BASE64             $KEY
+HMAC_KEY_BASE64        $HMAC
+OPEN_PORTS             tcp/${SSH_P},tcp/8006,tcp/8007
+CMD_CYCLE_OPEN         /usr/sbin/nft add element inet hostguard spa_\$PORT { \$SRC }
+CMD_CYCLE_CLOSE        NONE
+CMD_CYCLE_TIMER        30
+EOF
+
+H=$(hostname -s)
+cat > /root/fwknop-client.rc <<EOF
+# Append to ~/.fwknoprc on the client (chmod 600). Needs: fwknop-client, wget.
+EOF
+for svc in "ssh:${SSH_P}" pve:8006 pbs:8007; do
+    cat >> /root/fwknop-client.rc <<EOF
+
+[${H}-${svc%%:*}]
+SPA_SERVER      ${SPA_SERVER}
+ACCESS          tcp/${svc##*:}
+ALLOW_IP        resolve
+RESOLVE_URL     https://api.ipify.org
+KEY_BASE64      $KEY
+HMAC_KEY_BASE64 $HMAC
+USE_HMAC        Y
+EOF
+done
+
+systemctl daemon-reload
+systemctl enable hostguard.service fwknop-server.service
+REMOTE
+    then
+        echo -e "${CLR_RED}✗ Error configuring fwknop / nftables lockdown${CLR_RESET}"
+        exit 1
+    fi
+
+    host_name=$(ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p $SSHPORT root@$SSHIP "hostname -s")
+    scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -P $SSHPORT \
+        root@$SSHIP:/root/fwknop-client.rc "/root/fwknop-${host_name}.rc"
+    echo -e "${CLR_GREEN}✓ fwknop configured, lockdown starts on the first real boot${CLR_RESET}"
+    echo -e "${CLR_YELLOW}⚠ SAVE THIS CLIENT CONFIG NOW (also on the host: /root/fwknop-client.rc):${CLR_RESET}"
+    cat "/root/fwknop-${host_name}.rc"
 }
 
 # Function to install Zabbix Agent
