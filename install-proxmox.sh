@@ -30,7 +30,7 @@ automated_install=false
 pve_fqdn=""
 pve_email=""
 pve_timezone="Europe/Warsaw"
-pve_root_password=""
+pve_root_password="${PVE_ROOT_PASSWORD:-}"  # env var keeps the password out of ps/history
 pve_keyboard="en-us"
 pve_country="us"
 pve_filesystem="ext4"
@@ -63,7 +63,7 @@ show_help() {
     echo "Automated install options (required with --automated-install):"
     echo "  --pve-fqdn FQDN               Fully qualified domain name (e.g., pve.example.com)"
     echo "  --pve-email EMAIL             Admin email address"
-    echo "  --pve-root-password PASSWORD  Root password for Proxmox"
+    echo "  --pve-root-password PASSWORD  Root password for Proxmox (or env PVE_ROOT_PASSWORD)"
     echo "  --pve-timezone TIMEZONE       Timezone (default: Europe/Warsaw)"
     echo "  --pve-keyboard LAYOUT         Keyboard layout (default: en-us)"
     echo "  --pve-country CODE            Country code (default: us)"
@@ -123,6 +123,10 @@ describe_plugin() {
         "run_tteck_post-pve-install")
             echo "[Default]"
             echo "Run additional post-installation tasks from https://github.com/community-scripts/ProxmoxVE"
+            ;;
+        "set_no_subscription_repo")
+            echo "[Default]"
+            echo "Disable enterprise repos (pve, ceph) and enable pve-no-subscription (needed by install_kernel/setup_hvpatch without a subscription)"
             ;;
         "set_network")
             echo "[Default]"
@@ -219,6 +223,9 @@ run_plugin() {
         "set_network")
             set_network
             ;;
+        "set_no_subscription_repo")
+            set_no_subscription_repo
+            ;;
         "update_locale_gen")
             update_locale_gen
             ;;
@@ -265,7 +272,7 @@ run_plugin() {
 }
 
 # Default list of plugins
-plugin_list="update_locale_gen,set_network,run_tteck_post-pve-install,register_acme_account,disable_rpcbind,install_iptables_rule,snat_zone,add_ssh_key_to_authorized_keys,change_ssh_port,add_tun_lxc_device,zabbix_agent,setup_private_subnet,install_kernel,setup_hvpatch,setup_fwknop"
+plugin_list="update_locale_gen,set_network,run_tteck_post-pve-install,set_no_subscription_repo,register_acme_account,disable_rpcbind,install_iptables_rule,snat_zone,add_ssh_key_to_authorized_keys,change_ssh_port,add_tun_lxc_device,zabbix_agent,setup_private_subnet,install_kernel,setup_hvpatch,setup_fwknop"
 
 # Parsing command line options
 while [[ $# -gt 0 ]]; do
@@ -647,11 +654,6 @@ set_network() {
         read -r MAIN_IPV4_GW
     fi
 
-    # Check if the MAIN_IPV6_CIDR variable has a value
-    if [ -z "$MAIN_IPV6_CIDR" ]; then
-        echo "Enter the value for MAIN_IPV6_CIDR manually:"
-        read -r MAIN_IPV6_CIDR
-    fi
 
     # Check if the MAIN_MAC_ADDR variable has a value
     if [ -z "$MAIN_MAC_ADDR" ]; then
@@ -663,7 +665,13 @@ set_network() {
     sed -i "s|#MAIN_IPV4_CIDR#|$MAIN_IPV4_CIDR|g" ~/interfaces_sample
     sed -i "s|#MAIN_IPV4_GW#|$MAIN_IPV4_GW|g" ~/interfaces_sample
     sed -i "s|#MAIN_MAC_ADDR#|$MAIN_MAC_ADDR|g" ~/interfaces_sample
-    sed -i "s|#MAIN_IPV6_CIDR#|$MAIN_IPV6_CIDR|g" ~/interfaces_sample
+    # IPv6: rescue without a global IPv6 (e.g. OVH) -> drop the inet6 block instead of asking;
+    # the fe80::1 gateway in the template is Hetzner-specific, so OVH never gets it.
+    if [ -n "$MAIN_IPV6_CIDR" ] && [ "$use_ovh" = false ]; then
+        sed -i "s|#MAIN_IPV6_CIDR#|$MAIN_IPV6_CIDR|g" ~/interfaces_sample
+    else
+        sed -i '/^iface vmbr0 inet6 static/,$d' ~/interfaces_sample
+    fi
 
     # Choose DNS based on platform (OVH or Hetzner)
     if [ "$use_ovh" = true ]; then
@@ -673,6 +681,7 @@ set_network() {
         DNS1="185.12.64.1"    # Hetzner DNS
         DNS2="185.12.64.2"    # Hetzner secondary DNS
     fi
+    sed -i "s|dns-nameservers .*|dns-nameservers $DNS1 $DNS2|" ~/interfaces_sample
 
     # Display the configuration for user verification
     if [ "$verbose" = true ]; then
@@ -1077,6 +1086,26 @@ create_autoinstall_iso() {
 
     if proxmox-auto-install-assistant prepare-iso "$source_iso" --fetch-from iso --answer-file "$answer_toml" --tmp /tmp --output "$output_iso" >&2; then
         echo -e "${CLR_GREEN}✓ Created auto-install ISO: $output_iso${CLR_RESET}" >&2
+        # Boot the "Automated" GRUB entry at once: a VNC client connecting during the 10 s countdown
+        # sends input that stops it and the menu then waits for Enter. Same-length in-place patch,
+        # because xorriso cannot rebuild this ISO (overlapping GPT partitions).
+        if python3 - "$output_iso" >&2 <<'PYEOF'
+import mmap, sys
+old = b"auto-installer-mode.toml ]; then\n    set timeout-style=menu\n    set timeout=10\n"
+new = old.replace(b"timeout=10\n", b"timeout=0 \n")
+with open(sys.argv[1], "r+b") as f:
+    m = mmap.mmap(f.fileno(), 0)
+    pos = m.find(old)
+    if pos < 0 or m.find(old, pos + 1) >= 0:
+        sys.exit(1)
+    m[pos:pos + len(new)] = new
+    m.flush()
+PYEOF
+        then
+            echo -e "${CLR_GREEN}✓ GRUB set to start the automated installer immediately${CLR_RESET}" >&2
+        else
+            echo -e "${CLR_YELLOW}⚠ GRUB timeout not patched (layout changed); select 'Automated' in VNC if the menu waits${CLR_RESET}" >&2
+        fi
         echo "$output_iso"
     else
         echo -e "${CLR_RED}✗ Error creating auto-install ISO${CLR_RESET}" >&2
@@ -1184,6 +1213,21 @@ run_tteck_post-pve-install() {
     ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p $SSHPORT $SSHIP  -t  'bash -c "$(curl -fsSL https://raw.githubusercontent.com/community-scripts/ProxmoxVE/main/tools/pve/post-pve-install.sh)"'
 }
 
+set_no_subscription_repo() {
+    ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p $SSHPORT root@$SSHIP '
+        set -e
+        . /etc/os-release
+        for f in /etc/apt/sources.list.d/pve-enterprise.sources /etc/apt/sources.list.d/ceph.sources; do
+            [ -f "$f" ] && ! grep -q "^Enabled:" "$f" && echo "Enabled: false" >> "$f"
+        done
+        sed -i "s/^deb /# deb /" /etc/apt/sources.list.d/pve-enterprise.list /etc/apt/sources.list.d/ceph.list 2>/dev/null || true
+        if ! grep -rqs pve-no-subscription /etc/apt/sources.list /etc/apt/sources.list.d/; then
+            printf "Types: deb\nURIs: http://download.proxmox.com/debian/pve\nSuites: %s\nComponents: pve-no-subscription\nSigned-By: /usr/share/keyrings/proxmox-archive-keyring.gpg\n" "$VERSION_CODENAME" > /etc/apt/sources.list.d/proxmox.sources
+        fi
+        apt-get update -qq
+    ' && echo -e "${CLR_GREEN}✓ pve-no-subscription repository enabled${CLR_RESET}" \
+      || { echo -e "${CLR_RED}✗ Error configuring pve-no-subscription repository${CLR_RESET}"; exit 1; }
+}
 
 setup_private_subnet() {
     [ -z "$private_subnet" ] && return 0
@@ -1584,6 +1628,21 @@ if [ "$skip_installer" = false ]; then
         # Use the auto-install ISO for installation
         install_iso="$auto_iso"
 
+        # Old ZFS pools on the target disks (e.g. a previous rpool) can make the installer stop and ask
+        # about renaming them. The disks are erased anyway, so clear their signatures now.
+        for disk in "${hard_disks[@]}"; do
+            if [ -n "$pve_disk_list" ]; then
+                [[ ",$pve_disk_list," == *",${disk#/dev/},"* ]] || continue
+            else
+                [ "$disk" = "${hard_disks[0]}" ] || continue  # without --pve-disk-list only /dev/vda is used
+            fi
+            for part in $(lsblk -l -n -p -o NAME,TYPE "$disk" | awk '$2 == "part" {print $1}'); do
+                command -v zpool >/dev/null && zpool labelclear -f "$part" >/dev/null 2>&1
+                wipefs -af "$part" >/dev/null
+            done
+            wipefs -af "$disk" >/dev/null && echo -e "${CLR_GREEN}✓ Wiped old signatures on $disk${CLR_RESET}"
+        done
+
         echo -e "${CLR_GREEN}✓ Automated installation prepared${CLR_RESET}"
         echo -e "${CLR_YELLOW}Starting automated installation (no VNC interaction needed)${CLR_RESET}"
         echo
@@ -1727,5 +1786,5 @@ done
 # Shut down the virtual machine if --no-shutdown option is not used
 if [ "$no_shutdown" = false ]; then
     echo "Shutting down the virtual machine..."
-    ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p $SSHPORT root@$SSHIP "poweroff" 2>&1  | grep -E -v "(Warning: Permanently added |Connection to $SSHIP closed)"
+    ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p $SSHPORT root@$SSHIP "poweroff" 2>&1  | grep -E -v "(Warning: Permanently added |Connection to $SSHIP closed)" || true
 fi
