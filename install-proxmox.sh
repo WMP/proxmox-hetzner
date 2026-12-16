@@ -1633,8 +1633,8 @@ if [ "$skip_installer" = false ]; then
             else
                 [ "$disk" = "${hard_disks[0]}" ] || continue  # without --pve-disk-list only /dev/vda is used
             fi
+            # wipefs -a also erases ZFS labels; zpool is avoided on purpose (Hetzner rescue wrapper asks to compile ZFS and blocks)
             for part in $(lsblk -l -n -p -o NAME,TYPE "$disk" | awk '$2 == "part" {print $1}'); do
-                command -v zpool >/dev/null && zpool labelclear -f "$part" >/dev/null 2>&1
                 wipefs -af "$part" >/dev/null
             done
             wipefs -af "$disk" >/dev/null && echo -e "${CLR_GREEN}✓ Wiped old signatures on $disk${CLR_RESET}"
