@@ -99,7 +99,7 @@ show_help() {
     echo "  # Standard manual installation (VNC):"
     echo "  $0"
     echo ""
-    echo "  # Automated installation (Proxmox 9+ only, no VNC needed):"
+    echo "  # Automated installation (Proxmox 8.2+, no VNC needed):"
     echo "  $0 --automated-install --proxmox-version 9 \\"
     echo "     --pve-fqdn pve.example.com \\"
     echo "     --pve-email admin@example.com \\"
@@ -447,20 +447,13 @@ fi
 
 # Validate automated install requirements
 if [ "$automated_install" = true ]; then
-    echo -e "${CLR_CYAN}Automated install using Proxmox auto-install-assistant (Proxmox 9+ only)${CLR_RESET}"
+    echo -e "${CLR_CYAN}Automated install using Proxmox auto-install-assistant (Proxmox 8.2+)${CLR_RESET}"
 
-    # Check if version is Proxmox 9+
-    if [[ "$proxmox_version" =~ ^[0-9]+$ ]]; then
-        if [ "$proxmox_version" -lt 9 ]; then
-            echo -e "${CLR_RED}✗ Error: --automated-install requires Proxmox 9 or higher${CLR_RESET}"
-            echo "Current version selection: $proxmox_version"
-            echo "Use --proxmox-version 9 or --proxmox-version latest"
-            exit 1
-        fi
-    elif [[ "$proxmox_version" =~ ^[0-9]+\.[0-9]+ ]]; then
-        major_ver=$(echo "$proxmox_version" | cut -d'.' -f1)
-        if [ "$major_ver" -lt 9 ]; then
-            echo -e "${CLR_RED}✗ Error: --automated-install requires Proxmox 9 or higher${CLR_RESET}"
+    # The automated installer exists since Proxmox VE 8.2
+    if [[ "$proxmox_version" =~ ^([0-9]+)(\.([0-9]+))? ]]; then
+        major_ver=${BASH_REMATCH[1]} minor_ver=${BASH_REMATCH[3]:-99}
+        if [ "$major_ver" -lt 8 ] || { [ "$major_ver" -eq 8 ] && [ "$minor_ver" -lt 2 ]; }; then
+            echo -e "${CLR_RED}✗ Error: --automated-install requires Proxmox 8.2 or higher${CLR_RESET}"
             echo "Current version selection: $proxmox_version"
             exit 1
         fi
@@ -1222,7 +1215,9 @@ set_no_subscription_repo() {
         done
         sed -i "s/^deb /# deb /" /etc/apt/sources.list.d/pve-enterprise.list /etc/apt/sources.list.d/ceph.list 2>/dev/null || true
         if ! grep -rqs pve-no-subscription /etc/apt/sources.list /etc/apt/sources.list.d/; then
-            printf "Types: deb\nURIs: http://download.proxmox.com/debian/pve\nSuites: %s\nComponents: pve-no-subscription\nSigned-By: /usr/share/keyrings/proxmox-archive-keyring.gpg\n" "$VERSION_CODENAME" > /etc/apt/sources.list.d/proxmox.sources
+            key=/usr/share/keyrings/proxmox-archive-keyring.gpg
+            [ -f "$key" ] || key=/etc/apt/trusted.gpg.d/proxmox-release-$VERSION_CODENAME.gpg  # PVE 8
+            printf "Types: deb\nURIs: http://download.proxmox.com/debian/pve\nSuites: %s\nComponents: pve-no-subscription\nSigned-By: %s\n" "$VERSION_CODENAME" "$key" > /etc/apt/sources.list.d/proxmox.sources
         fi
         apt-get update -qq
     ' && echo -e "${CLR_GREEN}✓ pve-no-subscription repository enabled${CLR_RESET}" \
