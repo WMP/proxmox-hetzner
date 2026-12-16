@@ -1456,7 +1456,9 @@ install_zabbix_agent() {
     hostname_param=${zabbix_hostname:+$zabbix_hostname}
 
     ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p $SSHPORT root@$SSHIP "
-        curl -fsSL https://wmp.github.io/zabbix/install.sh | bash -s -- $zabbix_server_address $agent_version_param $hostname_param
+        # Not curl | bash: apt (apt-listchanges) reads stdin and would swallow the rest of the script
+        curl -fsSL https://wmp.github.io/zabbix/install.sh -o /tmp/zabbix-install.sh &&
+        bash /tmp/zabbix-install.sh $zabbix_server_address $agent_version_param $hostname_param </dev/null
     " 2>&1 | grep -E -v "(Warning: Permanently added |Connection to $SSHIP closed)"
 }
 
