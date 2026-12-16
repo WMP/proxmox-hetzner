@@ -1550,10 +1550,10 @@ if [ "$skip_installer" = false ]; then
         answer_toml="/tmp/answer.toml"
         generate_answer_toml "$answer_toml"
 
-        # Display generated TOML
+        # Display generated TOML (root password masked: the output ends up in terminal scrollback and logs)
         echo -e "${CLR_CYAN}=== Generated answer.toml ===${CLR_RESET}"
         echo ""
-        cat "$answer_toml"
+        sed -E 's/^([[:space:]]*root_password[[:space:]]*=[[:space:]]*).*/\1"********"/' "$answer_toml"
         echo ""
 
         # Ask for confirmation unless --yes is specified
